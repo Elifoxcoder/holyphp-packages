@@ -1,0 +1,682 @@
+<?php
+/* webstream.hphp — Streaming HTTP/1.1 primitives for HolyPHP.
+ *
+ * Designed for high-throughput, low-RAM HTTP servers handling multi-GB uploads
+ * and downloads without buffering entire payloads in memory.
+ */
+
+function ws_status_text(int $code): string {
+    if ($code == 100) { return "Continue"; }
+    if ($code == 200) { return "OK"; }
+    if ($code == 201) { return "Created"; }
+    if ($code == 204) { return "No Content"; }
+    if ($code == 206) { return "Partial Content"; }
+    if ($code == 301) { return "Moved Permanently"; }
+    if ($code == 302) { return "Found"; }
+    if ($code == 304) { return "Not Modified"; }
+    if ($code == 400) { return "Bad Request"; }
+    if ($code == 401) { return "Unauthorized"; }
+    if ($code == 403) { return "Forbidden"; }
+    if ($code == 404) { return "Not Found"; }
+    if ($code == 405) { return "Method Not Allowed"; }
+    if ($code == 408) { return "Request Timeout"; }
+    if ($code == 409) { return "Conflict"; }
+    if ($code == 411) { return "Length Required"; }
+    if ($code == 413) { return "Payload Too Large"; }
+    if ($code == 416) { return "Range Not Satisfiable"; }
+    if ($code == 422) { return "Unprocessable Entity"; }
+    if ($code == 429) { return "Too Many Requests"; }
+    if ($code == 500) { return "Internal Server Error"; }
+    if ($code == 503) { return "Service Unavailable"; }
+    if ($code == 507) { return "Insufficient Storage"; }
+    return "Status";
+}
+
+function ws_strrpos(string $hay, string $needle): int {
+    $pos = -1;
+    $off = 0;
+    $hlen = strlen($hay);
+    $nlen = strlen($needle);
+    if ($nlen == 0 || $nlen > $hlen) { return -1; }
+    while ($off <= $hlen - $nlen) {
+        $p = strpos($hay, $needle, $off);
+        if ($p === false) { break; }
+        $pos = intval($p);
+        $off = $pos + 1;
+    }
+    return $pos;
+}
+
+function ws_parse_query(string $q) {
+    $out = [];
+    if ($q == "") {
+        return $out;
+    }
+    $parts = explode("&", $q);
+    foreach ($parts as $pair) {
+        if ($pair == "") { continue; }
+        $eq = strpos($pair, "=");
+        if ($eq === false) {
+            $out[urldecode($pair)] = "";
+        } else {
+            $k = urldecode(substr($pair, 0, $eq));
+            $v = urldecode(substr($pair, $eq + 1));
+            $out[$k] = $v;
+        }
+    }
+    return $out;
+}
+
+function ws_header_get($headers, string $name, string $default = ""): string {
+    $k = strtolower($name);
+    if (array_key_exists($k, $headers)) {
+        return strval($headers[$k]);
+    }
+    return $default;
+}
+
+function ws_send_all($client, string $data): bool {
+    $total = strlen($data);
+    $sent = 0;
+    $idle = 0;
+    while ($sent < $total) {
+        $chunk = "";
+        if ($sent == 0) { $chunk = $data; } else { $chunk = substr($data, $sent); }
+        $n = stream_send($client, $chunk);
+        if ($n > 0) {
+            $sent = $sent + $n;
+            $idle = 0;
+        } else {
+            if (stream_eof($client)) { return false; }
+            $idle = $idle + 1;
+            if ($idle > 100) { return false; }
+            usleep(5000);
+        }
+    }
+    return true;
+}
+
+function ws_send_response($client, int $status, string $ctype, string $body, $extraHeaders = []): void {
+    $head = "HTTP/1.1 " . $status . " " . ws_status_text($status) . "\r\n";
+    if ($ctype != "") {
+        $head = $head . "Content-Type: " . $ctype . "\r\n";
+    }
+    $head = $head . "Content-Length: " . strlen($body) . "\r\n";
+    foreach ($extraHeaders as $k => $v) {
+        $head = $head . strval($k) . ": " . strval($v) . "\r\n";
+    }
+    $head = $head . "Connection: close\r\n\r\n";
+    ws_send_all($client, $head);
+    if (strlen($body) > 0) {
+        ws_send_all($client, $body);
+    }
+    stream_close($client);
+}
+
+function ws_send_json($client, mixed $data, int $status = 200, $extraHeaders = []): void {
+    $body = json_encode($data);
+    $extraHeaders["Cache-Control"] = "no-store";
+    ws_send_response($client, $status, "application/json; charset=utf-8", $body, $extraHeaders);
+}
+
+function ws_send_xaccel($client, string $internalUri, string $ctype, string $disposition = "", $extraHeaders = []): void {
+    $head = "HTTP/1.1 200 OK\r\n";
+    $head = $head . "Content-Type: " . $ctype . "\r\n";
+    $head = $head . "X-Accel-Redirect: " . $internalUri . "\r\n";
+    $head = $head . "X-Accel-Buffering: no\r\n";
+    if ($disposition != "") {
+        $head = $head . "Content-Disposition: " . $disposition . "\r\n";
+    }
+    foreach ($extraHeaders as $k => $v) {
+        $head = $head . strval($k) . ": " . strval($v) . "\r\n";
+    }
+    $head = $head . "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    ws_send_all($client, $head);
+    stream_close($client);
+}
+
+function ws_send_file($client, string $path, string $ctype, string $rangeHeader = "", string $disposition = ""): bool {
+    if (!is_file($path)) {
+        ws_send_response($client, 404, "text/plain; charset=utf-8", "File not found\n");
+        return false;
+    }
+    $size = filesize($path);
+    $start = 0;
+    $end = $size - 1;
+    if ($end < 0) { $end = 0; }
+    $status = 200;
+
+    if ($size > 0 && $rangeHeader != "" && strpos($rangeHeader, "bytes=") === 0) {
+        $spec = trim(substr($rangeHeader, 6));
+        $comma = strpos($spec, ",");
+        if ($comma !== false) { $spec = substr($spec, 0, $comma); }
+        $dash = strpos($spec, "-");
+        if ($dash !== false) {
+            $sStr = trim(substr($spec, 0, $dash));
+            $eStr = trim(substr($spec, $dash + 1));
+            if ($sStr == "" && $eStr != "") {
+                $suffix = intval($eStr);
+                if ($suffix > 0) {
+                    $start = $size - $suffix;
+                    if ($start < 0) { $start = 0; }
+                    $end = $size - 1;
+                    $status = 206;
+                }
+            } else {
+                $start = intval($sStr);
+                if ($eStr != "") {
+                    $end = intval($eStr);
+                }
+                if ($end >= $size) { $end = $size - 1; }
+                if ($start >= 0 && $start <= $end && $start < $size) {
+                    $status = 206;
+                } else {
+                    ws_send_response($client, 416, "text/plain; charset=utf-8", "Range Not Satisfiable\n", [
+                        "Content-Range" => "bytes */" . $size
+                    ]);
+                    return false;
+                }
+            }
+        }
+    }
+
+    $sendLen = 0;
+    if ($size > 0) { $sendLen = ($end - $start) + 1; }
+    $head = "HTTP/1.1 " . $status . " " . ws_status_text($status) . "\r\n";
+    $head = $head . "Content-Type: " . $ctype . "\r\n";
+    $head = $head . "Accept-Ranges: bytes\r\n";
+    $head = $head . "Content-Length: " . $sendLen . "\r\n";
+    if ($status == 206) {
+        $head = $head . "Content-Range: bytes " . $start . "-" . $end . "/" . $size . "\r\n";
+    }
+    if ($disposition != "") {
+        $head = $head . "Content-Disposition: " . $disposition . "\r\n";
+    }
+    $head = $head . "Connection: close\r\n\r\n";
+    if (!ws_send_all($client, $head)) {
+        stream_close($client);
+        return false;
+    }
+
+    if ($sendLen > 0) {
+        $fh = fopen($path, "rb");
+        if ($fh === false) {
+            stream_close($client);
+            return false;
+        }
+        /* Skip to start if Range offset > 0 */
+        $skipped = 0;
+        while ($skipped < $start) {
+            $want = $start - $skipped;
+            if ($want > 262144) { $want = 262144; }
+            $d = fread($fh, $want);
+            if ($d == "") { break; }
+            $skipped = $skipped + strlen($d);
+        }
+        $remaining = $sendLen;
+        while ($remaining > 0) {
+            $want = $remaining;
+            if ($remaining > 262144) { $want = 262144; }
+            $buf = fread($fh, $want);
+            if ($buf == "") { break; }
+            if (!ws_send_all($client, $buf)) {
+                fclose($fh);
+                stream_close($client);
+                return false;
+            }
+            $remaining = $remaining - strlen($buf);
+        }
+        fclose($fh);
+    }
+    stream_close($client);
+    return true;
+}
+
+function ws_read_headers($client, int $maxHeaderBytes = 65536, int $timeoutMs = 15000) {
+    $buf = "";
+    $waited = 0;
+    $hdrEnd = -1;
+    while (strlen($buf) < $maxHeaderBytes) {
+        $pos = strpos($buf, "\r\n\r\n");
+        if ($pos !== false) {
+            $hdrEnd = intval($pos);
+            break;
+        }
+        $ready = stream_ready([$client], 200);
+        if (count($ready) == 0) {
+            $waited = $waited + 200;
+            if ($waited >= $timeoutMs || stream_eof($client)) {
+                return ["ok" => false, "error" => "header timeout"];
+            }
+            continue;
+        }
+        $chunk = stream_recv($client, 16384);
+        if ($chunk == "") {
+            if (stream_eof($client)) {
+                return ["ok" => false, "error" => "connection closed"];
+            }
+            $waited = $waited + 20;
+            continue;
+        }
+        $waited = 0;
+        $buf = $buf . $chunk;
+    }
+
+    if ($hdrEnd < 0) {
+        return ["ok" => false, "error" => "headers too large or incomplete"];
+    }
+
+    $headRaw = substr($buf, 0, $hdrEnd);
+    $leftover = substr($buf, $hdrEnd + 4);
+    $lines = explode("\r\n", $headRaw);
+    if (count($lines) == 0 || trim($lines[0]) == "") {
+        return ["ok" => false, "error" => "empty request line"];
+    }
+    $first = explode(" ", trim($lines[0]));
+    if (count($first) < 2) {
+        return ["ok" => false, "error" => "malformed request line"];
+    }
+    $method = strtoupper($first[0]);
+    $target = $first[1];
+    $version = "HTTP/1.1";
+    if (count($first) >= 3) { $version = $first[2]; }
+
+    $qpos = strpos($target, "?");
+    if ($qpos === false) {
+        $path = $target;
+        $query = "";
+    } else {
+        $path = substr($target, 0, $qpos);
+        $query = substr($target, $qpos + 1);
+    }
+    $path = urldecode($path);
+    $qparams = ws_parse_query($query);
+
+    $headers = [];
+    for ($i = 1; $i < count($lines); $i++) {
+        $colon = strpos($lines[$i], ":");
+        if ($colon === false) { continue; }
+        $hk = strtolower(trim(substr($lines[$i], 0, $colon)));
+        $hv = trim(substr($lines[$i], $colon + 1));
+        $headers[$hk] = $hv;
+    }
+
+    $expect = strtolower(ws_header_get($headers, "expect", ""));
+    if ($expect == "100-continue") {
+        ws_send_all($client, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    return [
+        "ok" => true,
+        "method" => $method,
+        "target" => $target,
+        "path" => $path,
+        "query" => $query,
+        "queryParams" => $qparams,
+        "version" => $version,
+        "headers" => $headers,
+        "leftover" => $leftover,
+        "error" => ""
+    ];
+}
+
+function ws_recv_more($client, int $maxBytes = 262144, int $idleTimeoutMs = 30000): string {
+    $waited = 0;
+    while ($waited < $idleTimeoutMs) {
+        $ready = stream_ready([$client], 500);
+        if (count($ready) == 0) {
+            if (stream_eof($client)) { return ""; }
+            $waited = $waited + 500;
+            continue;
+        }
+        $chunk = stream_recv($client, $maxBytes);
+        if ($chunk == "") {
+            if (stream_eof($client)) { return ""; }
+            $waited = $waited + 50;
+            usleep(10000);
+            continue;
+        }
+        return $chunk;
+    }
+    return "";
+}
+
+function ws_read_body_small($client, string $leftover, $headers, int $maxBytes = 16777216) {
+    $te = strtolower(ws_header_get($headers, "transfer-encoding", ""));
+    if (strpos($te, "chunked") !== false) {
+        $raw = $leftover;
+        $out = "";
+        while (true) {
+            $rn = strpos($raw, "\r\n");
+            while ($rn === false) {
+                $more = ws_recv_more($client, 65536, 15000);
+                if ($more == "") {
+                    return ["ok" => false, "body" => "", "error" => "incomplete chunk size"];
+                }
+                $raw = $raw . $more;
+                $rn = strpos($raw, "\r\n");
+            }
+            $sizeLine = trim(substr($raw, 0, $rn));
+            $semi = strpos($sizeLine, ";");
+            if ($semi !== false) { $sizeLine = trim(substr($sizeLine, 0, $semi)); }
+            $chunkLen = hexdec($sizeLine);
+            $raw = substr($raw, $rn + 2);
+            if ($chunkLen == 0) {
+                return ["ok" => true, "body" => $out, "error" => ""];
+            }
+            if (strlen($out) + $chunkLen > $maxBytes) {
+                return ["ok" => false, "body" => "", "error" => "payload too large"];
+            }
+            while (strlen($raw) < $chunkLen + 2) {
+                $more = ws_recv_more($client, 65536, 15000);
+                if ($more == "") {
+                    return ["ok" => false, "body" => "", "error" => "incomplete chunk data"];
+                }
+                $raw = $raw . $more;
+            }
+            $out = $out . substr($raw, 0, $chunkLen);
+            $raw = substr($raw, $chunkLen + 2);
+        }
+    }
+
+    $clStr = ws_header_get($headers, "content-length", "0");
+    $cl = intval($clStr);
+    if ($cl < 0) { $cl = 0; }
+    if ($cl > $maxBytes) {
+        return ["ok" => false, "body" => "", "error" => "payload too large"];
+    }
+    if ($cl == 0) {
+        return ["ok" => true, "body" => "", "error" => ""];
+    }
+    $buf = $leftover;
+    if (strlen($buf) > $cl) {
+        return ["ok" => true, "body" => substr($buf, 0, $cl), "error" => ""];
+    }
+    while (strlen($buf) < $cl) {
+        $need = $cl - strlen($buf);
+        if ($need > 262144) { $need = 262144; }
+        $more = ws_recv_more($client, $need, 20000);
+        if ($more == "") {
+            return ["ok" => false, "body" => "", "error" => "incomplete request body"];
+        }
+        $buf = $buf . $more;
+    }
+    return ["ok" => true, "body" => substr($buf, 0, $cl), "error" => ""];
+}
+
+function ws_stream_body_to_file($client, string $leftover, $headers, string $destPath, int $maxBytes) {
+    $fh = fopen($destPath, "wb");
+    if ($fh === false) {
+        return ["ok" => false, "bytes" => 0, "error" => "cannot open destination file"];
+    }
+
+    $te = strtolower(ws_header_get($headers, "transfer-encoding", ""));
+    $written = 0;
+
+    if (strpos($te, "chunked") !== false) {
+        $buf = $leftover;
+        while (true) {
+            $rn = strpos($buf, "\r\n");
+            while ($rn === false) {
+                $more = ws_recv_more($client, 262144, 60000);
+                if ($more == "") {
+                    fclose($fh);
+                    unlink($destPath);
+                    return ["ok" => false, "bytes" => $written, "error" => "upload aborted (chunk size)"];
+                }
+                $buf = $buf . $more;
+                if (strlen($buf) > 1048576 && strpos($buf, "\r\n") === false) {
+                    fclose($fh);
+                    unlink($destPath);
+                    return ["ok" => false, "bytes" => $written, "error" => "malformed chunk header"];
+                }
+                $rn = strpos($buf, "\r\n");
+            }
+            $sizeLine = trim(substr($buf, 0, $rn));
+            $semi = strpos($sizeLine, ";");
+            if ($semi !== false) { $sizeLine = trim(substr($sizeLine, 0, $semi)); }
+            $chunkLen = hexdec($sizeLine);
+            $buf = substr($buf, $rn + 2);
+            if ($chunkLen == 0) {
+                fclose($fh);
+                return ["ok" => true, "bytes" => $written, "error" => ""];
+            }
+            if ($written + $chunkLen > $maxBytes) {
+                fclose($fh);
+                unlink($destPath);
+                return ["ok" => false, "bytes" => $written, "error" => "file exceeds maximum upload size"];
+            }
+            $rem = $chunkLen;
+            while ($rem > 0) {
+                if (strlen($buf) == 0) {
+                    $want = $rem;
+                    if ($rem > 262144) { $want = 262144; }
+                    $buf = ws_recv_more($client, $want, 60000);
+                    if ($buf == "") {
+                        fclose($fh);
+                        unlink($destPath);
+                        return ["ok" => false, "bytes" => $written, "error" => "upload aborted (chunk body)"];
+                    }
+                }
+                $blen = strlen($buf);
+                $take = $rem;
+                if ($blen < $rem) { $take = $blen; }
+                $part = $buf;
+                if ($take != $blen) { $part = substr($buf, 0, $take); }
+                $w = fwrite($fh, $part);
+                if ($w != $take) {
+                    fclose($fh);
+                    unlink($destPath);
+                    return ["ok" => false, "bytes" => $written, "error" => "disk write failed"];
+                }
+                $written = $written + $take;
+                $rem = $rem - $take;
+                if ($take == $blen) { $buf = ""; } else { $buf = substr($buf, $take); }
+            }
+            /* Consume trailing \r\n */
+            while (strlen($buf) < 2) {
+                $more = ws_recv_more($client, 65536, 60000);
+                if ($more == "") {
+                    fclose($fh);
+                    unlink($destPath);
+                    return ["ok" => false, "bytes" => $written, "error" => "upload aborted (chunk trailer)"];
+                }
+                $buf = $buf . $more;
+            }
+            $buf = substr($buf, 2);
+        }
+    }
+
+    $clStr = ws_header_get($headers, "content-length", "");
+    if ($clStr == "") {
+        fclose($fh);
+        unlink($destPath);
+        return ["ok" => false, "bytes" => 0, "error" => "missing Content-Length"];
+    }
+    $cl = intval($clStr);
+    if ($cl < 0) {
+        fclose($fh);
+        unlink($destPath);
+        return ["ok" => false, "bytes" => 0, "error" => "invalid Content-Length"];
+    }
+    if ($cl > $maxBytes) {
+        fclose($fh);
+        unlink($destPath);
+        return ["ok" => false, "bytes" => 0, "error" => "file exceeds maximum upload size"];
+    }
+
+    if (strlen($leftover) > 0) {
+        $take = strlen($leftover);
+        if (strlen($leftover) > $cl) { $take = $cl; }
+        $part = $leftover;
+        if ($take != strlen($leftover)) { $part = substr($leftover, 0, $take); }
+        $w = fwrite($fh, $part);
+        if ($w != $take) {
+            fclose($fh);
+            unlink($destPath);
+            return ["ok" => false, "bytes" => $written, "error" => "disk write failed"];
+        }
+        $written = $written + $take;
+    }
+
+    while ($written < $cl) {
+        $need = $cl - $written;
+        if ($need > 262144) { $need = 262144; }
+        $chunk = ws_recv_more($client, $need, 60000);
+        if ($chunk == "") {
+            fclose($fh);
+            unlink($destPath);
+            return ["ok" => false, "bytes" => $written, "error" => "upload interrupted"];
+        }
+        $take = strlen($chunk);
+        if ($written + $take > $cl) {
+            $take = $cl - $written;
+            $chunk = substr($chunk, 0, $take);
+        }
+        $w = fwrite($fh, $chunk);
+        if ($w != $take) {
+            fclose($fh);
+            unlink($destPath);
+            return ["ok" => false, "bytes" => $written, "error" => "disk write failed"];
+        }
+        $written = $written + $take;
+    }
+
+    fclose($fh);
+    return ["ok" => true, "bytes" => $written, "error" => ""];
+}
+
+function ws_shell_quote(string $s): string {
+    return "'" . str_replace("'", "'\"'\"'", $s) . "'";
+}
+
+function ws_random_code(int $len, string $alphabet): string {
+    $alphaLen = strlen($alphabet);
+    if ($len <= 0 || $alphaLen <= 0) { return ""; }
+    $limit = 256 - (256 % $alphaLen);
+    $out = "";
+    while (strlen($out) < $len) {
+        $bytes = random_bytes(32);
+        $blen = strlen($bytes);
+        for ($i = 0; $i < $blen && strlen($out) < $len; $i++) {
+            $b = str_u8_at($bytes, $i);
+            if ($b >= $limit) { continue; }
+            $idx = $b % $alphaLen;
+            $out = $out . substr($alphabet, $idx, 1);
+        }
+    }
+    return $out;
+}
+
+function ws_trim_dots_spaces(string $s): string {
+    $t = trim($s);
+    while (strlen($t) > 0) {
+        $f = substr($t, 0, 1);
+        if ($f == "." || $f == " ") { $t = substr($t, 1); } else { break; }
+    }
+    while (strlen($t) > 0) {
+        $l = substr($t, strlen($t) - 1, 1);
+        if ($l == "." || $l == " ") { $t = substr($t, 0, strlen($t) - 1); } else { break; }
+    }
+    return $t;
+}
+
+function ws_safe_filename(string $name): string {
+    $n = trim($name);
+    $n = str_replace("\\", "/", $n);
+    $slash = ws_strrpos($n, "/");
+    if ($slash >= 0) {
+        $n = substr($n, $slash + 1);
+    }
+    $clean = "";
+    $len = strlen($n);
+    for ($i = 0; $i < $len; $i++) {
+        $b = str_u8_at($n, $i);
+        if ($b < 32 || $b == 127) { continue; }
+        $ch = substr($n, $i, 1);
+        if ($ch == "/" || $ch == "\\" || $ch == ":" || $ch == "*" || $ch == "?" || $ch == "\"" || $ch == "<" || $ch == ">" || $ch == "|" || $ch == ";") {
+            $clean = $clean . "_";
+        } else {
+            $clean = $clean . $ch;
+        }
+    }
+    while (strpos($clean, "..") !== false) {
+        $clean = str_replace("..", ".", $clean);
+    }
+    $clean = ws_trim_dots_spaces($clean);
+    if ($clean == "") { return "file.bin"; }
+    if (strlen($clean) > 180) {
+        $dot = ws_strrpos($clean, ".");
+        if ($dot >= 0 && strlen($clean) - $dot <= 12) {
+            $ext = substr($clean, $dot);
+            $clean = substr($clean, 0, 180 - strlen($ext)) . $ext;
+        } else {
+            $clean = substr($clean, 0, 180);
+        }
+    }
+    return $clean;
+}
+
+function ws_mime_for_ext(string $ext): string {
+    $e = strtolower(ws_trim_dots_spaces($ext));
+    if ($e == "pdf") { return "application/pdf"; }
+    if ($e == "png") { return "image/png"; }
+    if ($e == "jpg" || $e == "jpeg" || $e == "jfif") { return "image/jpeg"; }
+    if ($e == "gif") { return "image/gif"; }
+    if ($e == "webp") { return "image/webp"; }
+    if ($e == "avif") { return "image/avif"; }
+    if ($e == "heic") { return "image/heic"; }
+    if ($e == "heif") { return "image/heif"; }
+    if ($e == "bmp") { return "image/bmp"; }
+    if ($e == "tif" || $e == "tiff") { return "image/tiff"; }
+    if ($e == "svg") { return "image/svg+xml"; }
+    if ($e == "ico") { return "image/x-icon"; }
+    if ($e == "mp4" || $e == "m4v") { return "video/mp4"; }
+    if ($e == "webm") { return "video/webm"; }
+    if ($e == "mov") { return "video/quicktime"; }
+    if ($e == "mkv") { return "video/x-matroska"; }
+    if ($e == "avi") { return "video/x-msvideo"; }
+    if ($e == "wmv") { return "video/x-ms-wmv"; }
+    if ($e == "flv") { return "video/x-flv"; }
+    if ($e == "mpeg" || $e == "mpg") { return "video/mpeg"; }
+    if ($e == "ts") { return "video/mp2t"; }
+    if ($e == "ogv") { return "video/ogg"; }
+    if ($e == "3gp") { return "video/3gpp"; }
+    if ($e == "mp3") { return "audio/mpeg"; }
+    if ($e == "wav") { return "audio/wav"; }
+    if ($e == "flac") { return "audio/flac"; }
+    if ($e == "ogg" || $e == "oga") { return "audio/ogg"; }
+    if ($e == "opus") { return "audio/opus"; }
+    if ($e == "m4a" || $e == "aac") { return "audio/mp4"; }
+    if ($e == "wma") { return "audio/x-ms-wma"; }
+    if ($e == "aiff" || $e == "aif") { return "audio/aiff"; }
+    if ($e == "csv") { return "text/csv; charset=utf-8"; }
+    if ($e == "tsv") { return "text/tab-separated-values; charset=utf-8"; }
+    if ($e == "xlsx") { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"; }
+    if ($e == "xls") { return "application/vnd.ms-excel"; }
+    if ($e == "ods") { return "application/vnd.oasis.opendocument.spreadsheet"; }
+    if ($e == "docx") { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"; }
+    if ($e == "doc") { return "application/msword"; }
+    if ($e == "odt") { return "application/vnd.oasis.opendocument.text"; }
+    if ($e == "pptx") { return "application/vnd.openxmlformats-officedocument.presentationml.presentation"; }
+    if ($e == "odp") { return "application/vnd.oasis.opendocument.presentation"; }
+    if ($e == "rtf") { return "application/rtf"; }
+    if ($e == "zip") { return "application/zip"; }
+    if ($e == "tar") { return "application/x-tar"; }
+    if ($e == "gz" || $e == "tgz") { return "application/gzip"; }
+    if ($e == "bz2") { return "application/x-bzip2"; }
+    if ($e == "xz") { return "application/x-xz"; }
+    if ($e == "zst") { return "application/zstd"; }
+    if ($e == "7z") { return "application/x-7z-compressed"; }
+    if ($e == "rar") { return "application/vnd.rar"; }
+    if ($e == "txt" || $e == "log" || $e == "md" || $e == "ini" || $e == "conf" || $e == "env") { return "text/plain; charset=utf-8"; }
+    if ($e == "json") { return "application/json; charset=utf-8"; }
+    if ($e == "xml") { return "application/xml; charset=utf-8"; }
+    if ($e == "yaml" || $e == "yml") { return "text/yaml; charset=utf-8"; }
+    if ($e == "html" || $e == "htm") { return "text/html; charset=utf-8"; }
+    if ($e == "css") { return "text/css; charset=utf-8"; }
+    if ($e == "js" || $e == "mjs") { return "text/javascript; charset=utf-8"; }
+    if ($e == "wasm") { return "application/wasm"; }
+    if ($e == "py" || $e == "c" || $e == "h" || $e == "cpp" || $e == "rs" || $e == "go" || $e == "php" || $e == "hphp" || $e == "sh" || $e == "sql") { return "text/plain; charset=utf-8"; }
+    return "application/octet-stream";
+}

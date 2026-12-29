@@ -1,0 +1,7 @@
+{
+  "name": "webstream",
+  "version": "1.0.0",
+  "entry": "webstream.hphp",
+  "description": "Streaming HTTP/1.1 server primitives for HolyPHP: zero-RAM streaming file uploads up to multi-GB, Range/chunked file downloads, X-Accel-Redirect, MIME types, POSIX shell escaping, and CSPRNG code generation",
+  "author": "Elifox Multitool"
+}
